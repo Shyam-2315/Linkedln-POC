@@ -1,6 +1,10 @@
 """
 Sync service: handles seed and incremental synchronization of jobs from
-the Fantastic Jobs API into the local SQLite database.
+the configured job API provider into the local SQLite database.
+
+Supports multiple providers via the JOB_API_PROVIDER setting:
+- "rapidapi": Uses the Fantastic Jobs LinkedIn Job Search API (default)
+- "arbeitnow": Uses the free Arbeitnow Job Board API (for testing)
 """
 
 import logging
@@ -9,8 +13,10 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import Job, JobHistory
 from app.fantastic_jobs_client import api_client, FantasticJobsAPIError
+from app.arbeitnow_jobs_client import arbeitnow_client, ArbeitnowAPIError
 
 logger = logging.getLogger(__name__)
 
@@ -18,25 +24,80 @@ logger = logging.getLogger(__name__)
 TRACKED_FIELDS = ["title", "description", "location", "salary_raw"]
 
 
+def _fetch_jobs_from_provider(
+    title: Optional[str] = None,
+    location: Optional[str] = None,
+    time_frame: Optional[str] = None,
+    organization_slug: Optional[str] = None,
+    max_results: int = 20,
+) -> list[dict]:
+    """
+    Fetch jobs from the configured provider.
+
+    Routes to either the RapidAPI client or Arbeitnow client based on
+    the JOB_API_PROVIDER setting. Returns normalized job dicts in the
+    same format regardless of provider.
+    """
+    provider = settings.JOB_API_PROVIDER.lower()
+    logger.info("Provider: %s", provider)
+
+    if provider == "arbeitnow":
+        # Arbeitnow uses a simple search parameter; time_frame is not applicable
+        search = title  # Use title as the search keyword
+        return arbeitnow_client.fetch_jobs(search=search, max_results=max_results)
+    else:
+        # Default: RapidAPI / Fantastic Jobs
+        return api_client.fetch_all_active_jobs(
+            title=title or None,
+            location=location or None,
+            time_frame=time_frame or settings.SEED_TIME_FRAME,
+            limit=max_results,
+            max_results=max_results,
+            organization_slug=organization_slug or None,
+        )
+
+
 def run_seed_sync(
     db_session: Session,
     title: Optional[str] = None,
     location: Optional[str] = None,
     organization_slug: Optional[str] = None,
+    time_frame: Optional[str] = None,
 ) -> dict:
     """
     Initial seed sync: fetch ALL active jobs and insert new ones into the database.
 
-    Returns a summary dict with jobs_fetched and jobs_created counts.
-    """
-    try:
-        logger.info("Starting seed sync (title=%s, location=%s, org=%s)", title, location, organization_slug)
+    Args:
+        time_frame: Defaults to SEED_TIME_FRAME from config (typically "7d").
+                    Must be one of: 1h, 24h, 7d, 6m.
 
-        jobs = api_client.fetch_all_active_jobs(
-            title=title or None,
-            location=location or None,
-            organization_slug=organization_slug or None,
+    Returns a summary dict with jobs_fetched and jobs_created counts.
+
+    Raises:
+        ValueError: If time_frame is invalid (caught by routes for HTTP 400).
+    """
+    # Use configured default if not explicitly provided
+    if time_frame is None:
+        time_frame = settings.SEED_TIME_FRAME
+
+    try:
+        logger.info(
+            "Starting seed sync (title=%s, location=%s, org=%s, time_frame=%s)",
+            title, location, organization_slug, time_frame,
         )
+
+        seed_limit = settings.SEED_JOB_LIMIT
+        logger.info("Seed job limit: %d (set via SEED_JOB_LIMIT)", seed_limit)
+
+        jobs = _fetch_jobs_from_provider(
+            title=title,
+            location=location,
+            time_frame=time_frame,
+            organization_slug=organization_slug,
+            max_results=seed_limit,
+        )
+
+        logger.info("Processing %d jobs", len(jobs))
 
         jobs_created = 0
         now = datetime.now(timezone.utc)
@@ -87,7 +148,7 @@ def run_seed_sync(
 
         return {"jobs_fetched": len(jobs), "jobs_created": jobs_created}
 
-    except FantasticJobsAPIError as e:
+    except (FantasticJobsAPIError, ArbeitnowAPIError) as e:
         logger.error("API error during seed sync: %s", str(e))
         db_session.rollback()
         raise
@@ -226,19 +287,53 @@ def run_incremental_sync(
 
 
 def _parse_date(value) -> Optional[datetime]:
-    """Attempt to parse a date string into a datetime object."""
+    """
+    Parse a date value into a timezone-aware datetime object.
+
+    Supports:
+        - datetime objects (returned as-is)
+        - Unix timestamps as int or float (e.g., 1700000000)
+        - ISO format strings (e.g., "2026-08-11T20:30:00", "2026-08-11T20:30:00Z")
+        - Date-only strings (e.g., "2026-08-11")
+        - None, empty strings, or invalid values (returns None safely)
+    """
     if value is None:
         return None
     if isinstance(value, datetime):
         return value
+
+    # Handle Unix timestamps (int or float)
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            logger.debug("Could not parse Unix timestamp: %s", value)
+            return None
+
+    # Convert to string for string-based parsing
+    str_value = str(value).strip()
+    if not str_value:
+        return None
+
+    # Check if the string is a numeric Unix timestamp (e.g., "1700000000")
     try:
-        # Try ISO format first
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        numeric = float(str_value)
+        # Sanity check: Unix timestamps are typically > 1_000_000_000 (year ~2001)
+        # and < 10_000_000_000 (year ~2286 for seconds)
+        if 1_000_000_000 <= numeric < 10_000_000_000:
+            return datetime.fromtimestamp(numeric, tz=timezone.utc)
     except (ValueError, TypeError):
         pass
+
+    # Try ISO format
     try:
-        # Try common date format
-        return datetime.strptime(str(value), "%Y-%m-%d")
+        return datetime.fromisoformat(str_value.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        pass
+
+    # Try date-only format
+    try:
+        return datetime.strptime(str_value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     except (ValueError, TypeError):
         logger.debug("Could not parse date: %s", value)
         return None

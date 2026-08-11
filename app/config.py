@@ -18,6 +18,14 @@ class Settings:
     SEARCH_TITLE: str = os.getenv("SEARCH_TITLE", "")
     SEARCH_LOCATION: str = os.getenv("SEARCH_LOCATION", "")
     SEARCH_ORGANIZATION_SLUG: str = os.getenv("SEARCH_ORGANIZATION_SLUG", "")
+    SEED_TIME_FRAME: str = os.getenv("SEED_TIME_FRAME", "7d")
+    SEED_JOB_LIMIT: int = int(os.getenv("SEED_JOB_LIMIT", "20"))
+
+    # Provider selection: "rapidapi" (default) or "arbeitnow" (free test API)
+    JOB_API_PROVIDER: str = os.getenv("JOB_API_PROVIDER", "rapidapi")
+
+    # Scheduler control: set to "false" to disable automatic sync (for manual testing)
+    ENABLE_SCHEDULER: bool = os.getenv("ENABLE_SCHEDULER", "true").lower() in ("true", "1", "yes")
 
 
 settings = Settings()

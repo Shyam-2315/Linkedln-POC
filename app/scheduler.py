@@ -40,7 +40,11 @@ def _scheduled_sync_job():
 
 
 def start_scheduler():
-    """Configure and start the background scheduler."""
+    """Configure and start the background scheduler (if enabled)."""
+    if not settings.ENABLE_SCHEDULER:
+        logger.info("Scheduler disabled (ENABLE_SCHEDULER=false). Skipping.")
+        return
+
     interval_minutes = settings.SYNC_INTERVAL_MINUTES
 
     scheduler.add_job(

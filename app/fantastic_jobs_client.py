@@ -16,6 +16,10 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Valid time_frame values per endpoint
+ACTIVE_JOB_TIME_FRAMES = ("1h", "24h", "7d", "6m")
+EXPIRED_JOB_TIME_FRAMES = ("1h", "1d", "1m", "6m")
+
 
 class FantasticJobsAPIError(Exception):
     """Raised when the API returns a non-recoverable error."""
@@ -24,6 +28,13 @@ class FantasticJobsAPIError(Exception):
         self.status_code = status_code
         self.body = body
         super().__init__(f"FantasticJobsAPI error {status_code}: {body}")
+
+
+class FantasticJobsQuotaError(FantasticJobsAPIError):
+    """Raised when the RapidAPI monthly quota is exhausted (non-retryable 429)."""
+
+    def __init__(self, body: str):
+        super().__init__(status_code=429, body=body)
 
 
 class FantasticJobsClient:
@@ -75,8 +86,13 @@ class FantasticJobsClient:
                     self.rate_limit_requests_remaining,
                 )
 
-                # Retry on 429 or 5xx
+                # Retry on 429 or 5xx — but NOT on monthly quota exhaustion
                 if response.status_code == 429 or response.status_code >= 500:
+                    # Detect non-retryable monthly quota exhaustion
+                    if response.status_code == 429 and _is_quota_exhausted(response.text):
+                        logger.error("Monthly API quota exhausted. Not retrying.")
+                        raise FantasticJobsQuotaError(response.text)
+
                     if attempt < self.MAX_RETRIES - 1:
                         sleep_time = self.BACKOFF_SECONDS[attempt]
                         logger.warning(
@@ -128,7 +144,7 @@ class FantasticJobsClient:
         self,
         title: Optional[str] = None,
         location: Optional[str] = None,
-        time_frame: Optional[str] = None,
+        time_frame: str = "7d",
         limit: int = 100,
         offset: int = 0,
         organization_slug: Optional[str] = None,
@@ -136,36 +152,70 @@ class FantasticJobsClient:
         """
         Fetch one page of active jobs from the API.
 
+        Args:
+            time_frame: Required. Must be one of: 1h, 24h, 7d, 6m.
+
         Returns a list of normalized job dicts.
+
+        Raises:
+            ValueError: If time_frame is not a valid value.
         """
-        params: dict = {"limit": limit, "offset": offset}
+        # Validate time_frame — the API rejects requests without it
+        if time_frame not in ACTIVE_JOB_TIME_FRAMES:
+            raise ValueError(
+                f"Invalid time_frame '{time_frame}' for active jobs. "
+                f"Must be one of: {', '.join(ACTIVE_JOB_TIME_FRAMES)}"
+            )
+
+        params: dict = {"limit": limit, "offset": offset, "time_frame": time_frame}
         if title:
             params["title"] = title
         if location:
             params["location"] = location
-        if time_frame:
-            params["time_frame"] = time_frame
         if organization_slug:
             params["organization_slug"] = organization_slug
 
+        logger.info("Fetching jobs: limit=%d, offset=%d, time_frame=%s", limit, offset, time_frame)
         raw_jobs = self._request("GET", "/active-jb", params=params)
-        logger.info("Fetched %d active jobs (offset=%d)", len(raw_jobs), offset)
+        logger.info("Received %d jobs from API (offset=%d)", len(raw_jobs), offset)
         return [self._normalize_job(job) for job in raw_jobs]
 
     def fetch_all_active_jobs(
         self,
         title: Optional[str] = None,
         location: Optional[str] = None,
-        time_frame: Optional[str] = None,
+        time_frame: str = "7d",
         limit: int = 100,
+        max_results: Optional[int] = None,
         organization_slug: Optional[str] = None,
     ) -> list[dict]:
         """
-        Fetch ALL active jobs by paginating through results.
+        Fetch active jobs by paginating through results.
 
-        Stops when an empty page is returned or max_pages is reached.
+        Args:
+            time_frame: Required. Must be one of: 1h, 24h, 7d, 6m.
+            limit: Page size sent to the API per request.
+            max_results: If set, caps the total number of jobs returned and stops
+                         pagination once reached. The first page request will use
+                         min(limit, max_results) as the API limit parameter.
+
+        Stops when an empty page is returned, max_pages is reached, or
+        max_results jobs have been collected.
         Returns aggregated list of normalized job dicts.
+
+        Raises:
+            ValueError: If time_frame is not a valid value.
         """
+        # Validate early so we don't fail mid-pagination
+        if time_frame not in ACTIVE_JOB_TIME_FRAMES:
+            raise ValueError(
+                f"Invalid time_frame '{time_frame}' for active jobs. "
+                f"Must be one of: {', '.join(ACTIVE_JOB_TIME_FRAMES)}"
+            )
+
+        # If max_results is set, cap the per-page limit to avoid over-fetching
+        effective_limit = min(limit, max_results) if max_results else limit
+
         all_jobs: list[dict] = []
         offset = 0
 
@@ -174,7 +224,7 @@ class FantasticJobsClient:
                 title=title,
                 location=location,
                 time_frame=time_frame,
-                limit=limit,
+                limit=effective_limit,
                 offset=offset,
                 organization_slug=organization_slug,
             )
@@ -183,8 +233,14 @@ class FantasticJobsClient:
                 break
 
             all_jobs.extend(page_jobs)
-            offset += limit
+            offset += effective_limit
             logger.info("Page %d fetched, total jobs so far: %d", page + 1, len(all_jobs))
+
+            # Stop if we've reached the max_results cap
+            if max_results and len(all_jobs) >= max_results:
+                all_jobs = all_jobs[:max_results]
+                logger.info("Reached max_results cap (%d), stopping pagination.", max_results)
+                break
 
         logger.info("Total active jobs fetched: %d", len(all_jobs))
         return all_jobs
@@ -193,9 +249,21 @@ class FantasticJobsClient:
         """
         Fetch jobs that have expired/closed within the given time_frame.
 
-        Valid time_frame values: '1h', '1d', '1m', '6m'
+        Args:
+            time_frame: Must be one of: 1h, 1d, 1m, 6m.
+
         Returns a list of normalized job dicts.
+
+        Raises:
+            ValueError: If time_frame is not a valid value.
         """
+        # Validate time_frame for expired jobs endpoint
+        if time_frame not in EXPIRED_JOB_TIME_FRAMES:
+            raise ValueError(
+                f"Invalid time_frame '{time_frame}' for expired jobs. "
+                f"Must be one of: {', '.join(EXPIRED_JOB_TIME_FRAMES)}"
+            )
+
         params = {"time_frame": time_frame}
         raw_jobs = self._request("GET", "/expired-jb", params=params)
         logger.info("Fetched %d expired jobs (time_frame=%s)", len(raw_jobs), time_frame)
@@ -229,6 +297,15 @@ class FantasticJobsClient:
             "date_posted": raw.get("date_posted") or raw.get("posted_date"),
             "raw_json": json.dumps(raw),
         }
+
+
+def _is_quota_exhausted(response_body: str) -> bool:
+    """
+    Detect if a 429 response indicates monthly quota exhaustion (non-retryable)
+    vs. a temporary rate limit (retryable).
+    """
+    body_lower = response_body.lower()
+    return "monthly" in body_lower or "exceeded" in body_lower and "quota" in body_lower
 
 
 # Module-level singleton for use across the application

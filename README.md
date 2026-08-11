@@ -73,6 +73,24 @@ curl -X POST http://127.0.0.1:8000/sync/seed \
   -d '{"title": "software engineer", "location": "United States"}'
 ```
 
+> **Note on `time_frame`**: The underlying API **requires** a `time_frame` parameter on every
+> request to `/active-jb`. The seed endpoint defaults to `7d` (configurable via the
+> `SEED_TIME_FRAME` env var). You can override it per request:
+>
+> ```bash
+> curl -X POST http://127.0.0.1:8000/sync/seed \
+>   -H "Content-Type: application/json" \
+>   -d '{"title": "software engineer", "location": "United States", "time_frame": "6m"}'
+> ```
+>
+> **Valid `time_frame` values:**
+> - Active jobs (`/active-jb`): `1h`, `24h`, `7d`, `6m`
+> - Expired jobs (`/expired-jb`): `1h`, `1d`, `1m`, `6m`
+>
+> **Swagger UI tip**: If Swagger shows `"string"` as a placeholder value for optional fields,
+> clear them or set to `null` before submitting — sending the literal text `"string"` will
+> produce unexpected results.
+
 ### Manual Incremental Sync
 
 ```bash
@@ -125,6 +143,7 @@ All changes (created, updated, expired) are recorded in the `job_history` table 
 | `SEARCH_TITLE` | | Job title filter for automatic sync |
 | `SEARCH_LOCATION` | | Location filter for automatic sync |
 | `SEARCH_ORGANIZATION_SLUG` | | Organization filter for automatic sync |
+| `SEED_TIME_FRAME` | `7d` | How far back to look when seeding (1h, 24h, 7d, 6m) |
 
 ## Project Structure
 

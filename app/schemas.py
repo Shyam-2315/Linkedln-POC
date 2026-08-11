@@ -27,6 +27,15 @@ class JobListItem(BaseModel):
         from_attributes = True
 
 
+class PaginatedJobsResponse(BaseModel):
+    """Paginated list of jobs with total count."""
+
+    items: list[JobListItem]
+    total: int
+    limit: int
+    offset: int
+
+
 class JobDetail(BaseModel):
     """Full job detail including description and raw_json."""
 
@@ -43,7 +52,7 @@ class JobDetail(BaseModel):
     date_posted: Optional[datetime] = None
     first_seen_at: datetime
     last_seen_at: datetime
-    raw_json: Optional[Any] = None  # Will be parsed from JSON string
+    raw_json: Optional[Any] = None
 
     class Config:
         from_attributes = True
